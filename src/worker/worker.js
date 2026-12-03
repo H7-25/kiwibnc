@@ -245,8 +245,22 @@ function listenToQueue(app) {
         await c.onAccepted();
     });
 
+    function onOrderedConnectionEvent(name, handler) {
+        app.queue.on(name, event => {
+            const con = cons.get(event.id);
+            if (!(con instanceof ConnectionOutgoing) || !con.correlatedEcho) {
+                return handler(event);
+            }
+            // IPC listeners can overlap while an earlier batch awaits a hook.
+            // Keep entire IPC batches, CAP changes, close and open in wire order.
+            const next = (con.echoEvents || Promise.resolve()).then(() => handler(event));
+            con.echoEvents = next.catch(err => l.error('Upstream echo event:', err.stack || err));
+            return con.echoEvents;
+        });
+    }
+
     // When the socket layer has opened a new outgoing connection
-    app.queue.on('connection.open', async (event) => {
+    onOrderedConnectionEvent('connection.open', async (event) => {
         let con = cons.get(event.id);
         if (con) {
             await con.onUpstreamConnected();
@@ -254,7 +268,7 @@ function listenToQueue(app) {
     });
 
     // When the socket layer reports a connection is already active (worker restart scenario)
-    app.queue.on('connection.existing', async (event) => {
+    onOrderedConnectionEvent('connection.existing', async (event) => {
         let con = cons.get(event.id);
         if (con && con instanceof ConnectionOutgoing) {
             l.info(`Connection ${event.id} already active in sockets, restoring state`);
@@ -265,6 +279,7 @@ function listenToQueue(app) {
 
             // Socket survived our restart so CAP was never renegotiated; re-fetch
             // the authoritative list in case our reloaded caps are stale.
+            con.startEchoSession(true);
             con.writeLine('CAP', 'LIST');
         }
     });
@@ -308,7 +323,7 @@ function listenToQueue(app) {
     app.queue.on('connection.error', async (event) => {
         l.error(`Server error ${event.id} ${event.error.message}`);
     });
-    app.queue.on('connection.close', async (event) => {
+    onOrderedConnectionEvent('connection.close', async (event) => {
         if (event.error) {
             l.debug(`Connection ${event.id} closed. Error: ${event.error.code}`);
         } else {
@@ -327,7 +342,7 @@ function listenToQueue(app) {
             l.error(`Error closing connection ${event.id}:`, err.stack || err.message);
         }
     });
-    app.queue.on('connection.data', async (event) => {
+    onOrderedConnectionEvent('connection.data', async (event) => {
         let timer = app.stats.timerStart('worker.process_message_time');
         let con = cons.get(event.id);
         if (!con) {
@@ -356,7 +371,7 @@ function listenToQueue(app) {
     });
 
     // Handle batched data from sockets (more efficient than individual messages)
-    app.queue.on('connection.data.batch', async (event) => {
+    onOrderedConnectionEvent('connection.data.batch', async (event) => {
         let con = cons.get(event.id);
         if (!con) {
             l.warn('Recieved batch data for unknown connection ' + event.id);

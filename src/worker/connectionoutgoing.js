@@ -1,6 +1,7 @@
 const { v4: uuidv4 } = require('uuid');
 const Irc = require('irc-framework');
 const hooks = require('./hooks');
+const { CorrelatedEcho } = require('./correlatedecho');
 const Helpers = require('../libs/helpers');
 const { ConnectionState, IrcBuffer } = require('./connectionstate');
 
@@ -127,7 +128,7 @@ class ConnectionOutgoing {
         this.queue.sendToSockets('connection.throttle', {id: this.id, interval});
     }
 
-    write(msg, priority = null) {
+    write(msg, priority = null, canSend = null) {
         let msgObj;
 
         if (typeof msg === 'string') {
@@ -137,7 +138,7 @@ class ConnectionOutgoing {
         }
 
         return hooks.emit('message_to_upstream', {upstream: this, message: msgObj}).then(hook => {
-            if (hook.prevent) {
+            if (hook.prevent || (canSend && !canSend())) {
                 return;
             }
 
@@ -167,6 +168,7 @@ class ConnectionOutgoing {
                 data: rawLine + '\r\n',
                 priority: isPriority
             });
+            if (canSend) return true;
         });
     }
 
@@ -196,6 +198,9 @@ class ConnectionOutgoing {
     }
 
     async messageFromUpstream(message, raw) {
+        const session = this.correlatedEcho;
+        if (session && await session.consume(message)) return;
+
         await this.state.maybeLoad();
 
         // Yield periodically during high-volume message forwarding (e.g., /list with 5000+ channels)
@@ -255,7 +260,27 @@ class ConnectionOutgoing {
         }
     }
 
+    get correlatedEcho() {
+        // A reloaded worker can receive data before the socket inventory arrives.
+        if (this.echoSession === undefined && this.state.host) {
+            this.echoSession = CorrelatedEcho.forHost(this);
+            if (this.echoSession) this.echoSession.restoredBatches = new Set();
+        }
+        return this.echoSession;
+    }
+
+    startEchoSession(restored = false) {
+        if (this.echoSession) this.echoSession.close();
+        this.echoSession = CorrelatedEcho.forHost(this);
+        if (restored && this.echoSession) {
+            this.echoSession.restoredBatches = new Set();
+            l.warn('Experimental echo: worker restored, previous pending sends have unknown outcomes.', this.id);
+        }
+    }
+
     async onUpstreamConnected() {
+        this.startEchoSession();
+        if (this.echoSession) this.state.caps = new Set();
         // Reset some state. They will be re-populated when upstream sends its registration burst again
         this.state.connected = true;
         this.state.netRegistered = false;
@@ -285,6 +310,7 @@ class ConnectionOutgoing {
     }
 
     async onUpstreamClosed(err) {
+        if (this.correlatedEcho) this.correlatedEcho.close();
         // If we were trying to reconnect, continue with that instead
         if (this.state.tempGet('reconnecting')) {
             this.reconnect();

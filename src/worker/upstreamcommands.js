@@ -1,6 +1,7 @@
 const { mParam, mParamU, parseMask, modeTypes, parseMode, parsePrefixes, getModesStatus } = require('../libs/helpers');
 const msgIdGenerator = require('../libs/msgIdGenerator');
 const hooks = require('./hooks');
+const { required: echoCaps } = require('./correlatedecho');
 
 let commands = Object.create(null);
 
@@ -68,6 +69,14 @@ commands['CAP'] = async function(msg, con) {
             return false;
         }
 
+        if (con.correlatedEcho) {
+            // Even if the downstream extension is loaded, defer upstream echo to
+            // the session's post-welcome group request.
+            wantedCaps.delete('echo-message');
+            const names = offeredCaps.map(cap => cap.split('=')[0]);
+            con.correlatedEcho.offerGroup = echoCaps.every(cap => names.includes(cap));
+        }
+
         // Make a list of CAPs we want to REQ
         let requestingCaps = offeredCaps
             .filter((cap) => (
@@ -100,6 +109,7 @@ commands['CAP'] = async function(msg, con) {
         // Bare names so caps.has('echo-message') etc. match
         con.state.caps = new Set(caps.map((cap) => cap.split('=')[0]).filter(Boolean));
         con.state.markDirty();
+        if (con.correlatedEcho) con.correlatedEcho.listed(con.state.caps);
         return false;
     }
 
@@ -121,6 +131,11 @@ commands['CAP'] = async function(msg, con) {
             offered: offeredCaps,
         });
 
+        // On this host echo is enabled only during initial group negotiation.
+        // Never start enabling it mid-session while legacy writes are in flight.
+        if (con.correlatedEcho) {
+            hook.event.requesting = hook.event.requesting.filter(cap => cap !== 'echo-message');
+        }
         if (hook.event.requesting.length > 0) {
             con.writeLine('CAP', 'REQ', hook.event.requesting.join(' '));
         }
@@ -137,11 +152,22 @@ commands['CAP'] = async function(msg, con) {
         con.state.caps = caps;
         con.state.markDirty();
 
+        if (con.correlatedEcho && removedCaps.some(cap => echoCaps.includes(cap))) {
+            con.correlatedEcho.mode = 'checking';
+            if (con.correlatedEcho.hasWelcome) {
+                con.writeLine('CAP', 'LIST');
+            } else if (con.correlatedEcho.listBeforeWelcome) {
+                for (const cap of removedCaps) con.correlatedEcho.listBeforeWelcome.delete(cap);
+            }
+        }
+
         let hook = await hooks.emit('cap_del_upstream', {
             client: con,
             message: msg,
             deleted: removedCaps,
-            forwardToClient: [...removedCaps],
+            forwardToClient: con.correlatedEcho
+                ? removedCaps.filter(cap => !echoCaps.includes(cap))
+                : [...removedCaps],
         });
 
         if (hook.event.forwardToClient.length > 0) {
@@ -154,6 +180,10 @@ commands['CAP'] = async function(msg, con) {
         }
     }
 
+    if (con.correlatedEcho && mParamU(msg, 1, '') === 'NAK') {
+        con.correlatedEcho.capResponse(mParam(msg, 2, '').split(' '));
+    }
+
     // CAP * ACK :multi-prefix sasl
     if (mParamU(msg, 1, '') === 'ACK') {
         let acks = await accumulateMultiline(con, 'capack_receiving', msg);
@@ -161,7 +191,19 @@ commands['CAP'] = async function(msg, con) {
             return false;
         }
 
-        con.state.caps = new Set(acks);
+        if (con.correlatedEcho) {
+            for (const cap of acks) {
+                if (cap.startsWith('-')) con.state.caps.delete(cap.slice(1));
+                else con.state.caps.add(cap);
+            }
+            if (con.correlatedEcho.capResponse(acks)) {
+                con.state.markDirty();
+                return false;
+            }
+            if (con.state.receivedMotd && con.correlatedEcho.hasWelcome) con.writeLine('CAP', 'LIST');
+        } else {
+            con.state.caps = new Set(acks);
+        }
         con.state.markDirty();
 
         await hooks.emit('cap_ack_upstream', {client: this, caps: acks});
@@ -170,7 +212,7 @@ commands['CAP'] = async function(msg, con) {
         // probably an option to either continue on no/bad sasl auth or abort connection.
         if (acks.includes('sasl') && con.state.sasl.account && con.state.sasl.password) {
             con.writeLine('AUTHENTICATE PLAIN');
-        } else if (!con.state.receivedMotd) {
+        } else if (!con.state.receivedMotd || (con.correlatedEcho && !con.correlatedEcho.hasWelcome)) {
             endCapNegotiation(con);
         }
     }
@@ -202,14 +244,14 @@ commands['AUTHENTICATE'] = async function(msg, con) {
 
 // :jaguar.test 903 jilles :SASL authentication successful
 commands['903'] = async function(msg, con) {
-    if (!con.state.netRegistered) {
+    if (!con.state.netRegistered || (con.correlatedEcho && !con.correlatedEcho.hasWelcome)) {
         endCapNegotiation(con);
     }
 };
 
 // :server 904 <nick> :SASL authentication failed
 commands['904'] = async function(msg, con) {
-    if (!con.state.netRegistered) {
+    if (!con.state.netRegistered || (con.correlatedEcho && !con.correlatedEcho.hasWelcome)) {
         await con.state.tempSet('irc_error','Invalid network login');
         con.close();
     }
@@ -224,6 +266,7 @@ commands['001'] = async function(msg, con) {
 
     // Start throttling messages sent to the server so we don't get flooded off
     con.throttle(config.get('connections.write_throttle', 500));
+    if (con.correlatedEcho) con.correlatedEcho.welcomed();
 
     return false;
 };

@@ -11,6 +11,14 @@ const IrcMessage = require('irc-framework').Message;
 const MSG_TYPE_PRIVMSG = 1;
 const MSG_TYPE_NOTICE = 2;
 
+function anchorTimeSql(msgIdParam, includeRowId = false) {
+    // Without statistics SQLite may scan the buffer by time for each anchor.
+    return `(SELECT time${includeRowId ? ', rowid' : ''} FROM logs INDEXED BY logs_msgid
+        WHERE msgid = ${msgIdParam}
+          AND user_id = :user_id AND network_id = :network_id
+          AND bufferref = (SELECT id FROM data WHERE data = :buffer))`;
+}
+
 class SqliteMessageStore {
     constructor(config) {
         this.supportsWrite = true;
@@ -499,8 +507,8 @@ class SqliteMessageStore {
                 logs.user_id = :user_id
                 AND logs.network_id = :network_id
                 AND logs.bufferref = (SELECT id FROM data WHERE data = :buffer)
-                AND logs.time > (SELECT time FROM logs WHERE msgid = :msgid)
-            ORDER BY logs.time
+                AND (logs.time, logs.rowid) > ${anchorTimeSql(':msgid', true)}
+            ORDER BY logs.time ASC, logs.rowid ASC
             LIMIT :limit
         `);
         let rows = stmt.all({
@@ -585,8 +593,8 @@ class SqliteMessageStore {
                 logs.user_id = :user_id
                 AND logs.network_id = :network_id
                 AND logs.bufferref = (SELECT id FROM data WHERE data = :buffer)
-                AND logs.time <= (SELECT time FROM logs WHERE msgid = :msgid)
-            ORDER BY logs.time DESC
+                AND (logs.time, logs.rowid) < ${anchorTimeSql(':msgid', true)}
+            ORDER BY logs.time DESC, logs.rowid DESC
             LIMIT :limit
         `);
         let rows = stmt.all({
@@ -667,7 +675,7 @@ class SqliteMessageStore {
             fromSql = 'AND time >= :fromTime';
             sqlParams.fromTime = from.value;
         } else if (from.type === 'msgid') {
-            fromSql = 'AND time >= (SELECT time FROM logs WHERE msgid = :fromMsgid)';
+            fromSql = `AND time >= ${anchorTimeSql(':fromMsgid')}`;
             sqlParams.fromMsgid = from.value;
         }
 
@@ -676,7 +684,7 @@ class SqliteMessageStore {
             toSql = 'AND time < :toTime';
             sqlParams.toTime = to.value;
         } else if (to.type === 'msgid') {
-            toSql = 'AND time < (SELECT time FROM logs WHERE msgid = :toMsgid)';
+            toSql = `AND time < ${anchorTimeSql(':toMsgid')}`;
             sqlParams.toMsgid = to.value;
         }
 

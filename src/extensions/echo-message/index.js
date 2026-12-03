@@ -43,6 +43,9 @@ module.exports.init = async function init(hooks) {
         if(!upstream) {
             return;
         }
+        if (upstream.correlatedEcho && ['PRIVMSG', 'NOTICE', 'TAGMSG'].includes(event.message.command) &&
+                upstream.correlatedEcho.interested(event.message)) return;
+
         // If the server doesn't support echo-message we do it ourselves with our own message.
         if (!upstream.state.caps.has('echo-message')) {
             let msg = event.message;

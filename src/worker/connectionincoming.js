@@ -1,3 +1,4 @@
+const { ownLabel } = require('./correlatedecho');
 const { v4: uuidv4 } = require('uuid');
 const IrcMessage = require('irc-framework').Message;
 const { ConnectionState } = require('./connectionstate');
@@ -629,7 +630,13 @@ class ConnectionIncoming {
             if (message.command.toUpperCase() === 'WHO') {
                 this.upstream.whoClientQueue.push(this.id);
             }
-            this.upstream.write(raw + '\n');
+            // Reserve the experimental label namespace on passthrough commands too.
+            if (this.upstream.correlatedEcho && ownLabel(message.tags.label)) {
+                delete message.tags.label;
+                this.upstream.write(message);
+            } else {
+                this.upstream.write(raw + '\n');
+            }
         } else {
             l.debug('No connected upstream, not forwarding client data');
         }

@@ -52,6 +52,21 @@ async function runCommand(command, msg, con) {
         return hook.event.passthru;
     }
 
+    if (['PRIVMSG', 'NOTICE', 'TAGMSG'].includes(command)) {
+        const upstream = con.upstream;
+        if (upstream && upstream.correlatedEcho && upstream.correlatedEcho.interested(msg)) {
+            const outbound = cloneIrcMessage(msg);
+            outbound.tags = Object.create(null);
+            copyClientOnlyTags(msg, outbound, con);
+            if (await upstream.correlatedEcho.send(outbound, con) && command !== 'TAGMSG' &&
+                    !upstream.isChannelName(msg.params[0]) && !/[:\s]/u.test(msg.params[0])) {
+                upstream.state.getOrAddBuffer(msg.params[0], upstream);
+            }
+            // Already handled here. messageFromClient must never forward raw again.
+            return false;
+        }
+    }
+
     if (commands[command]) {
         return commands[command](msg, con);
     }
@@ -257,6 +272,20 @@ commands.USER = async function(msg, con) {
     return false;
 };
 
+// IRCv3 client-only keys have an optional DNS vendor followed by a tag name.
+const clientOnlyTag = /^\+(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\/)?[a-z0-9-]+$/i;
+
+function copyClientOnlyTags(msg, copy, client) {
+    if (!client.state.caps.has('message-tags')) {
+        return;
+    }
+    for (const key of Object.keys(msg.tags)) {
+        if (clientOnlyTag.test(key)) {
+            copy.tags[key] = msg.tags[key];
+        }
+    }
+}
+
 commands.NOTICE = async function(msg, con) {
     let msgId = msgIdGenerator.generateId();
 
@@ -270,6 +299,7 @@ commands.NOTICE = async function(msg, con) {
         let m = new Message('NOTICE', msg.params[0], msg.params[1]);
         m.prefix = con.upstream.state.nick;
         m.nick = con.upstream.state.nick;
+        copyClientOnlyTags(msg, m, client);
         m.tags.msgid = msgId;
         m.source = 'client';
         client.writeMsg(m);
@@ -309,6 +339,7 @@ commands.PRIVMSG = async function(msg, con) {
         let m = new Message('PRIVMSG', msg.params[0], msg.params[1]);
         m.prefix = con.upstream.state.nick;
         m.nick = con.upstream.state.nick;
+        copyClientOnlyTags(msg, m, client);
         m.tags.msgid = msgId;
         m.source = 'client';
         client.writeMsg(m);
