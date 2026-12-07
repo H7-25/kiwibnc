@@ -9,6 +9,13 @@ module.exports.init = async function init(hooks, app) {
     stats = app.stats.makePrefix('chathistory');
     hooks.on('available_caps', event => {
         event.caps.add('draft/chathistory');
+
+        if (
+            event.client.messages &&
+            event.client.messages.supportsReactionPlayback
+        ) {
+            event.caps.add('draft/event-playback');
+        }
     });
 
     hooks.on('message_from_client', event => {
@@ -51,6 +58,39 @@ async function handleCommand(event) {
     }
 
     if (messages) {
+        const reactionsByParent = new Map();
+
+        const playbackEnabled =
+            messageDb.supportsReactionPlayback &&
+            con.state.caps.has('draft/chathistory') &&
+            con.state.caps.has('draft/event-playback') &&
+            con.state.caps.has('message-tags') &&
+            con.state.caps.has('server-time') &&
+            con.state.caps.has('batch');
+
+        if (playbackEnabled && messages.length) {
+            const parentMsgids = messages.map(message =>
+                message.tags['draft/msgid'] || message.tags.msgid
+            ).filter(Boolean);
+
+            const reactions = await messageDb.getReactionEventsForMessages(
+                con.state.authUserId,
+                con.state.authNetworkId,
+                target,
+                parentMsgids,
+            );
+
+            for (const reaction of reactions) {
+                const parentMsgid = reaction.tags['+reply'];
+
+                if (!reactionsByParent.has(parentMsgid)) {
+                    reactionsByParent.set(parentMsgid, []);
+                }
+
+                reactionsByParent.get(parentMsgid).push(reaction);
+            }
+        }
+
         let batchId = Math.round(Math.random()*1e17).toString(36);
 
         let m = new Irc.Message('BATCH', '+' + batchId, 'chathistory', target);
@@ -58,8 +98,23 @@ async function handleCommand(event) {
         con.writeMsg(m);
 
         messages.forEach(message => {
+            const parentMsgid =
+                message.tags['draft/msgid'] || message.tags.msgid;
+
             message.tags.batch = batchId;
             con.writeMsg(message);
+
+            const reactions = reactionsByParent.get(parentMsgid);
+
+            if (reactions) {
+                for (const reaction of reactions) {
+                    reaction.tags.batch = batchId;
+                    reaction.tags['draft/chathistory-context'] = '';
+                    con.writeMsg(reaction);
+                }
+
+                reactionsByParent.delete(parentMsgid);
+            }
         });
 
         m = new Irc.Message('BATCH', '-' + batchId);

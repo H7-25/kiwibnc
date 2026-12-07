@@ -38,6 +38,28 @@ class MessageStores {
         return await readable.getTargets(...args);
     }
 
+    async getReactionEventsForMessages(...args) {
+        const readable = this.stores.find(s => s.supportsRead);
+
+        if (
+            !readable ||
+            typeof readable.getReactionEventsForMessages !== 'function'
+        ) {
+            return [];
+        }
+
+        return await readable.getReactionEventsForMessages(...args);
+    }
+
+    get supportsReactionPlayback() {
+        const readable = this.stores.find(s => s.supportsRead);
+
+        return Boolean(
+            readable &&
+            typeof readable.getReactionEventsForMessages === 'function'
+        );
+    }
+
     async getMessagesFromMsgId(...args) {
         let readable = this.stores.find(s => s.supportsRead);
         if (!readable) {

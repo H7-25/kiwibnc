@@ -580,6 +580,51 @@ class SqliteMessageStore {
         return rows;
     }
 
+    async getReactionEventsForMessages(userId, networkId, buffer, parentMsgids) {
+        const ids = [...new Set(parentMsgids.filter(
+            id => typeof id === 'string' && id.length > 0
+        ))];
+
+        if (!ids.length) {
+            return [];
+        }
+
+        const placeholders = ids.map(() => '?').join(', ');
+
+        const rows = this.db.prepare(`
+            SELECT
+                event_seq,
+                parent_msgid,
+                event_msgid,
+                event_time,
+                prefix,
+                target,
+                tags
+            FROM reaction_events
+            WHERE user_id = ?
+              AND network_id = ?
+              AND bufferref = (
+                  SELECT id FROM data WHERE data = ?
+              )
+              AND parent_msgid IN (${placeholders})
+            ORDER BY event_time ASC, event_seq ASC
+        `).all(userId, networkId, buffer, ...ids);
+
+        return rows.map(row => {
+            const message = new IrcMessage('TAGMSG');
+
+            message.prefix = row.prefix;
+            message.params = [row.target];
+            message.tags = JSON.parse(row.tags);
+
+            if (!message.tags.time) {
+                message.tags.time = new Date(row.event_time).toISOString();
+            }
+
+            return message;
+        });
+    }
+
     async getMessagesFromMsgId(userId, networkId, buffer, fromMsgId, length) {
         let messagesTmr = this.stats.timerStart('lookup.time');
 
