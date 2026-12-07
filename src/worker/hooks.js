@@ -22,10 +22,6 @@ commandHooks.addBuiltInHooks = function addBuiltInHooks() {
 
         const upstream = client.upstream;
 
-        if (!upstream || upstream.id !== '8377221f-b4c5-4c62-afea-0d628b2a2e1a') {
-            return;
-        }
-
         if (
             upstream &&
             client.supportsCapNotify() &&
