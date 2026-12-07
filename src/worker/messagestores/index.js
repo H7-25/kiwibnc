@@ -112,6 +112,17 @@ class MessageStores {
         });
     }
 
+    async storeReactionEvent(event) {
+        for (const store of this.stores) {
+            if (
+                store.supportsWrite &&
+                typeof store.storeReactionEvent === 'function'
+            ) {
+                await store.storeReactionEvent(event);
+            }
+        }
+    }
+
     async deleteUserMessages(userId) {
         for (const store of this.stores) {
             if (typeof store.deleteUserMessages === 'function') {

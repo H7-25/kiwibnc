@@ -273,6 +273,106 @@ function extractBufferName(con, message, messageNickIdx) {
     }
 }
 
+module.exports.prepareReactionEvent = prepareReactionEvent;
+function prepareReactionEvent(con, message) {
+    if (
+        message.command !== 'TAGMSG' ||
+        !message.tags ||
+        !message.nick ||
+        typeof message.prefix !== 'string' ||
+        !message.prefix ||
+        !Array.isArray(message.params) ||
+        message.params.length !== 1
+    ) {
+        return null;
+    }
+
+    const target = message.params[0];
+
+    if (
+        typeof target !== 'string' ||
+        !target ||
+        target.includes(',')
+    ) {
+        return null;
+    }
+
+    const tags = Object.assign(
+        Object.create(null),
+        message.tags,
+    );
+
+    const parentMsgid = tags['+reply'];
+
+    if (
+        typeof parentMsgid !== 'string' ||
+        !parentMsgid
+    ) {
+        return null;
+    }
+
+    const hasReact = Object.prototype.hasOwnProperty.call(
+        tags, '+draft/react',
+    );
+
+    const hasUnreact = Object.prototype.hasOwnProperty.call(
+        tags, '+draft/unreact',
+    );
+
+    if (hasReact === hasUnreact) {
+        return null;
+    }
+
+    const operation = hasReact ? 'react' : 'unreact';
+    const reaction = hasReact ?
+        tags['+draft/react'] :
+        tags['+draft/unreact'];
+
+    if (
+        typeof reaction !== 'string' ||
+        !reaction
+    ) {
+        return null;
+    }
+
+    const bufferName = extractBufferName(con, message, 0);
+
+    if (!bufferName) {
+        return null;
+    }
+
+    const eventMsgid =
+        tags['draft/msgid'] || tags.msgid || null;
+
+    let eventTime = Date.parse(tags.time);
+
+    if (!Number.isFinite(eventTime)) {
+        eventTime = Date.now();
+        tags.time = new Date(eventTime).toISOString();
+    }
+
+    // Remove transaction-specific tags before persistence.
+    delete tags.label;
+    delete tags.batch;
+    delete tags['inspircd.org/echo'];
+    delete tags['draft/chathistory-context'];
+
+    return {
+        userId: con.state.authUserId,
+        networkId: con.state.authNetworkId,
+        bufferName,
+        caseMapping: con.iSupportToken('CASEMAPPING'),
+        parentMsgid,
+        eventMsgid,
+        eventTime,
+        operation,
+        reaction,
+        prefix: message.prefix,
+        target,
+        tagsJson: JSON.stringify(tags),
+    };
+}
+
 module.exports.hasMinimatch = hasMinimatch;
 function hasMinimatch(list, value) {
     for (const item of list) {

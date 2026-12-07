@@ -1,4 +1,4 @@
-const { mParam, mParamU, parseMask, modeTypes, parseMode, parsePrefixes, getModesStatus } = require('../libs/helpers');
+const { mParam, mParamU, parseMask, modeTypes, parseMode, parsePrefixes, getModesStatus, prepareReactionEvent } = require('../libs/helpers');
 const msgIdGenerator = require('../libs/msgIdGenerator');
 const hooks = require('./hooks');
 const { required: echoCaps } = require('./correlatedecho');
@@ -526,6 +526,26 @@ commands.NICK = async function(msg, con) {
         con.state.nick = msg.params[0];
         con.state.markDirty();
     }
+};
+
+commands.TAGMSG = async function(msg, con) {
+    if (con.state.logging && con.state.netRegistered) {
+        const event = prepareReactionEvent(con, msg);
+
+        if (event) {
+            const target = event.bufferName;
+
+            const buffer = con.isChannelName(target) ?
+                con.state.getBuffer(target) :
+                null;
+
+            if (!buffer || buffer.joined) {
+                await con.messages.storeReactionEvent(event);
+            }
+        }
+    }
+
+    return true;
 };
 
 commands.PRIVMSG = async function(msg, con) {

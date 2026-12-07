@@ -154,6 +154,69 @@ class SqliteMessageStore {
             )
         `);
 
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS reaction_events (
+                event_seq INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                network_id INTEGER NOT NULL,
+                bufferref INTEGER NOT NULL,
+                parent_msgid TEXT NOT NULL,
+                event_msgid TEXT,
+                event_time INTEGER NOT NULL,
+                operation TEXT NOT NULL
+                    CHECK (operation IN ('react', 'unreact')),
+                reaction TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                target TEXT NOT NULL,
+                tags TEXT NOT NULL
+            )
+        `);
+
+        this.db.exec(`
+            CREATE INDEX IF NOT EXISTS reaction_events_parent
+            ON reaction_events (
+                user_id, network_id, bufferref,
+                parent_msgid, event_time, event_seq
+            )
+        `);
+
+        this.db.exec(`
+            CREATE INDEX IF NOT EXISTS reaction_events_timeline
+            ON reaction_events (
+                user_id, network_id, bufferref,
+                event_time, event_seq
+            )
+        `);
+
+        this.db.exec(`
+            CREATE UNIQUE INDEX IF NOT EXISTS reaction_events_msgid
+            ON reaction_events (
+                user_id, network_id, bufferref, event_msgid
+            )
+            WHERE event_msgid IS NOT NULL
+        `);
+
+        this.db.exec(`
+            CREATE TRIGGER IF NOT EXISTS reaction_events_delete_parent
+            AFTER DELETE ON logs
+            WHEN OLD.msgid IS NOT NULL AND OLD.msgid <> ''
+            BEGIN
+                DELETE FROM reaction_events
+                WHERE user_id = OLD.user_id
+                  AND network_id = OLD.network_id
+                  AND bufferref = OLD.bufferref
+                  AND parent_msgid = OLD.msgid
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM logs
+                      WHERE user_id = OLD.user_id
+                        AND network_id = OLD.network_id
+                        AND bufferref = OLD.bufferref
+                        AND msgid = OLD.msgid
+                  );
+            END
+        `);
+
         this.stmtInsertData = this.db.prepare("INSERT INTO data(data) values(?)");
         this.stmtInsertLogWithId = this.db.prepare(`
             INSERT INTO logs (
@@ -170,6 +233,41 @@ class SqliteMessageStore {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         this.stmtGetExistingDataId = this.db.prepare("SELECT id FROM data WHERE data = ?");
+
+        this.stmtFindReactionParent = this.db.prepare(`
+            SELECT
+                logs.bufferref,
+                d_buffer.data AS buffer
+            FROM logs
+            INNER JOIN data d_buffer ON logs.bufferref = d_buffer.id
+            WHERE logs.user_id = ?
+              AND logs.network_id = ?
+              AND logs.msgid = ?
+        `);
+
+        this.stmtInsertReactionEvent = this.db.prepare(`
+            INSERT INTO reaction_events (
+                user_id,
+                network_id,
+                bufferref,
+                parent_msgid,
+                event_msgid,
+                event_time,
+                operation,
+                reaction,
+                prefix,
+                target,
+                tags
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (
+                user_id,
+                network_id,
+                bufferref,
+                event_msgid
+            )
+            WHERE event_msgid IS NOT NULL
+            DO NOTHING
+        `);
 
         this.stmtUpdateChathistoryTarget = this.db.prepare(`
             INSERT INTO chathistory_targets (
@@ -773,6 +871,64 @@ class SqliteMessageStore {
         return row ? row.cnt : 0;
     }
 
+    writeReactionEvent(event) {
+        const fold = (value) => {
+            let result = value;
+
+            if (
+                event.caseMapping !== 'ascii' &&
+                event.caseMapping !== 'rfc1459' &&
+                event.caseMapping !== 'strict-rfc1459'
+            ) {
+                return result;
+            }
+
+            result = result.replace(/[A-Z]/g, c => c.toLowerCase());
+
+            if (
+                event.caseMapping === 'rfc1459' ||
+                event.caseMapping === 'strict-rfc1459'
+            ) {
+                result = result
+                    .replace(/\[/g, '{')
+                    .replace(/\]/g, '}')
+                    .replace(/\\/g, '|');
+            }
+
+            if (event.caseMapping === 'rfc1459') {
+                result = result.replace(/\^/g, '~');
+            }
+
+            return result;
+        };
+
+        const bufferName = fold(event.bufferName);
+
+        const parents = this.stmtFindReactionParent.all(
+            event.userId,
+            event.networkId,
+            event.parentMsgid,
+        ).filter(row => fold(row.buffer) === bufferName);
+
+        if (parents.length !== 1) {
+            return;
+        }
+
+        this.stmtInsertReactionEvent.run(
+            event.userId,
+            event.networkId,
+            parents[0].bufferref,
+            event.parentMsgid,
+            event.eventMsgid,
+            event.eventTime,
+            event.operation,
+            event.reaction,
+            event.prefix,
+            event.target,
+            event.tagsJson,
+        );
+    }
+
     async storeMessageLoop() {
         this.stats.gauge('messagestore.queue_length', this.storeQueue.length);
 
@@ -787,64 +943,71 @@ class SqliteMessageStore {
             return;
         }
 
-        let {message, upstreamCon, clientCon} = args;
-        let conState = upstreamCon.state;
-        let userId = conState.authUserId;
-        let networkId = conState.authNetworkId;
+        let {message, upstreamCon, clientCon, reactionEvent} = args;
 
+        let userId;
+        let networkId;
         let bufferName = '';
         let type = 0;
         let data = '';
         let params = '';
         let msgId = '';
-        // If no prefix, it's because we're sending it upstream (from the client)
-        let prefix = clientCon ? clientCon.state.nick : message.nick;
-        let time = new Date(message.tags.time || Helpers.isoTime());
+        let prefix;
+        let time;
 
-        // Ignore CTCP request/responses
-        if (
-            (message.command === 'PRIVMSG' || message.command === 'NOTICE') &&
-            message.params[1] && message.params[1][0] === '\x01'
-        ) {
-            // We do want to log ACTIONs though
-            if (!message.params[1].startsWith('\x01ACTION')) {
+        if (!reactionEvent) {
+            let conState = upstreamCon.state;
+            userId = conState.authUserId;
+            networkId = conState.authNetworkId;
+
+            // If no prefix, it's because we're sending it upstream (from the client)
+            prefix = clientCon ? clientCon.state.nick : message.nick;
+            time = new Date(message.tags.time || Helpers.isoTime());
+
+            // Ignore CTCP request/responses
+            if (
+                (message.command === 'PRIVMSG' || message.command === 'NOTICE') &&
+                message.params[1] && message.params[1][0] === '\x01'
+            ) {
+                // We do want to log ACTIONs though
+                if (!message.params[1].startsWith('\x01ACTION')) {
+                    this.storeQueueLooping = false;
+                    setImmediate(() => this.storeMessageLoop());
+                    return;
+                }
+            }
+
+            if (message.command === 'PRIVMSG') {
+                type = MSG_TYPE_PRIVMSG;
+                bufferName = Helpers.extractBufferName(upstreamCon, message, 0);
+                data = message.params[1];
+                params = message.params.slice(0, message.params.length - 1).join(' ');
+                msgId = message.tags['draft/msgid'] || message.tags['msgid'] || '';
+            } else if (message.command === 'NOTICE') {
+                type = MSG_TYPE_NOTICE;
+                bufferName = Helpers.extractBufferName(upstreamCon, message, 0);
+                // We store the last param as data so that it is searchable in future
+                data = message.params[1];
+                params = message.params.slice(0, message.params.length - 1).join(' ');
+                msgId = message.tags['draft/msgid'] || message.tags['msgid'] || '';
+            }
+
+            if (!type) {
                 this.storeQueueLooping = false;
-                // Nothing to store for this one, but the queue must keep draining
                 setImmediate(() => this.storeMessageLoop());
                 return;
             }
         }
 
-        if (message.command === 'PRIVMSG') {
-            type = MSG_TYPE_PRIVMSG;
-            bufferName = Helpers.extractBufferName(upstreamCon, message, 0);
-            data = message.params[1];
-            params = message.params.slice(0, message.params.length - 1).join(' ');
-            msgId = message.tags['draft/msgid'] || message.tags['msgid'] || '';
-        } else if (message.command === 'NOTICE') {
-            type = MSG_TYPE_NOTICE;
-            bufferName = Helpers.extractBufferName(upstreamCon, message, 0);
-            // We store the last param as data so that it is searchable in future
-            data = message.params[1];
-            params = message.params.slice(0, message.params.length - 1).join(' ');
-            msgId = message.tags['draft/msgid'] || message.tags['msgid'] || '';
-        }
-
-        if (!type) {
-            this.storeQueueLooping = false;
-            // Not a message type we log (JOIN, PART, ...), move on to the next queued item
-            setImmediate(() => this.storeMessageLoop());
-            return;
-        }
-
         let messagesTmr = this.stats.timerStart('store.time');
 
         try {
-            // Use better-sqlite3's transaction() instead of raw exec('BEGIN')/exec('COMMIT') so that
-            // db.inTransaction is properly updated. With raw exec('BEGIN'), better-sqlite3 doesn't
-            // track the open transaction, causing runDataCleanup to wrongly think the db is free and
-            // start its own write transaction, which results in SQLITE_BUSY.
             this.db.transaction(() => {
+                if (reactionEvent) {
+                    this.writeReactionEvent(reactionEvent);
+                    return;
+                }
+
                 let bufferId = this.dataId(bufferName);
                 let dataId = this.dataId(data);
                 let msgtagsId = this.dataId(JSON.stringify(message.tags));
@@ -873,7 +1036,6 @@ class SqliteMessageStore {
             })();
         } catch (err) {
             if (err.code === 'SQLITE_BUSY') {
-                // args has already been shifted off the queue, put it back or the message is lost
                 args.busyRetries = (args.busyRetries || 0) + 1;
                 if (args.busyRetries <= 10) {
                     l.warn('storeMessage: database busy, retrying in 100ms');
@@ -882,7 +1044,10 @@ class SqliteMessageStore {
                     l.error('storeMessage: database still busy after 10 retries, dropping message');
                     this.stats.increment('store.dropped');
                 }
-                setTimeout(() => { this.storeQueueLooping = false; this.storeMessageLoop(); }, 100);
+                setTimeout(() => {
+                    this.storeQueueLooping = false;
+                    this.storeMessageLoop();
+                }, 100);
                 return;
             }
             l.error('storeMessage error', err);
@@ -891,8 +1056,14 @@ class SqliteMessageStore {
         messagesTmr.stop();
 
         this.storeQueueLooping = false;
-        // Use setImmediate to schedule the next item, preventing stack overflow on large queues
-        // and allowing other event loop callbacks to run between items.
+        setImmediate(() => this.storeMessageLoop());
+    }
+
+    async storeReactionEvent(event) {
+        this.storeQueue.push({
+            reactionEvent: Object.freeze({...event}),
+        });
+
         setImmediate(() => this.storeMessageLoop());
     }
 
@@ -907,6 +1078,7 @@ class SqliteMessageStore {
 
     deleteUserMessages(userId) {
         this.db.transaction(() => {
+            this.db.prepare('DELETE FROM reaction_events WHERE user_id = ?').run(userId);
             this.db.prepare('DELETE FROM logs WHERE user_id = ?').run(userId);
             this.db.prepare('DELETE FROM chathistory_targets WHERE user_id = ?').run(userId);
         })();

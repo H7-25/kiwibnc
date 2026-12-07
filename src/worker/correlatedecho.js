@@ -1,6 +1,6 @@
 // One correlated echo instance per IRC transport.
 const { randomUUID } = require('crypto');
-const { cloneIrcMessage } = require('../libs/helpers');
+const { cloneIrcMessage, prepareReactionEvent } = require('../libs/helpers');
 const msgIds = require('../libs/msgIdGenerator');
 
 const required = ['message-tags', 'batch', 'labeled-response', 'echo-message'];
@@ -235,6 +235,12 @@ class CorrelatedEcho {
             if (tags['draft/msgid']) tags['draft/msgid'] = tags.msgid;
             if (!self && con.state.logging && con.state.netRegistered) {
                 await con.messages.storeMessage(msg, con, null);
+            }
+        } else if (isReaction && !self && con.state.logging && con.state.netRegistered) {
+            const event = prepareReactionEvent(con, msg);
+
+            if (event) {
+                await con.messages.storeReactionEvent(event);
             }
         }
         con.forEachClient(client => {
