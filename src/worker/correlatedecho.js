@@ -1,4 +1,4 @@
-// One instance per IRC transport. Only the exact configured devel host opts in.
+// One correlated echo instance per IRC transport.
 const { randomUUID } = require('crypto');
 const { cloneIrcMessage } = require('../libs/helpers');
 const msgIds = require('../libs/msgIdGenerator');
@@ -8,13 +8,6 @@ const prefix = 'kb-echo-';
 const ownLabel = label => typeof label === 'string' && label.startsWith(prefix);
 
 class CorrelatedEcho {
-    static forHost(upstream) {
-        const host = config.get('connections.experimental_echo_host', '');
-        if (typeof host === 'string' && host && host === upstream.state.host) {
-            return new CorrelatedEcho(upstream);
-        }
-        return null;
-    }
 
     constructor(upstream) {
         this.upstream = upstream;

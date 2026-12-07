@@ -277,7 +277,7 @@ class ConnectionOutgoing {
     get correlatedEcho() {
         // A reloaded worker can receive data before the socket inventory arrives.
         if (this.echoSession === undefined && this.state.host) {
-            this.echoSession = CorrelatedEcho.forHost(this);
+            this.echoSession = new CorrelatedEcho(this);
             if (this.echoSession) this.echoSession.restoredBatches = new Set();
         }
         return this.echoSession;
@@ -285,7 +285,7 @@ class ConnectionOutgoing {
 
     startEchoSession(restored = false) {
         if (this.echoSession) this.echoSession.close();
-        this.echoSession = CorrelatedEcho.forHost(this);
+        this.echoSession = new CorrelatedEcho(this);
         if (restored && this.echoSession) {
             this.echoSession.restoredBatches = new Set();
             l.warn('Experimental echo: worker restored, previous pending sends have unknown outcomes.', this.id);
