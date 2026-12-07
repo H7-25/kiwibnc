@@ -234,7 +234,16 @@ commands.CAP = async function(msg, con) {
 
     if (mParamU(msg, 0, '') === 'REQ') {
         let requested = mParam(msg, 1, '').split(' ');
-        let matched = requested.filter((cap) => availableCaps.has(cap));
+
+        if (
+            requested.includes('echo-message') &&
+            requested.some(cap => !availableCaps.has(cap))
+        ) {
+            con.writeFromBnc('CAP', '*', 'NAK', requested.join(' '));
+            return false;
+        }
+
+        let matched = requested.filter(cap => availableCaps.has(cap));
         con.state.caps = new Set([...con.state.caps, ...matched]);
         con.state.markDirty();
         con.writeFromBnc('CAP', '*', 'ACK', matched.join(' '));

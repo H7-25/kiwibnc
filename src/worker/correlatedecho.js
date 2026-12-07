@@ -224,6 +224,12 @@ class CorrelatedEcho {
         const cmd = entry.command;
         const target = msg.params[0];
         const channel = con.isChannelName(target);
+        const isReaction = cmd === 'TAGMSG' &&
+            Boolean(tags['+reply']) &&
+            (
+                Boolean(tags['+draft/react']) !==
+                Boolean(tags['+draft/unreact'])
+            );
         const buffer = channel && con.state.getBuffer(target);
         if (buffer && !buffer.joined) return true;
         // The separate, unlabelled delivery to ourselves runs through the normal
@@ -241,8 +247,9 @@ class CorrelatedEcho {
         con.forEachClient(client => {
             if (!client.state.netRegistered) return;
             const origin = client.id === entry.origin;
-            if ((origin || !channel) && !client.state.caps.has('echo-message')) return;
-            if ((self || cmd === 'TAGMSG') && !origin) return;
+            if ((origin || (!channel && !isReaction)) && !client.state.caps.has('echo-message')) return;
+            if ((self || (cmd === 'TAGMSG' && !isReaction)) && !origin) return;
+            if (isReaction && !client.state.caps.has('message-tags')) return;
             const copy = cloneIrcMessage(msg);
             if (!client.state.caps.has('message-tags')) {
                 for (const key of Object.keys(copy.tags)) {

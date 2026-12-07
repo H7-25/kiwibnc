@@ -109,7 +109,10 @@ commands['CAP'] = async function(msg, con) {
         // Bare names so caps.has('echo-message') etc. match
         con.state.caps = new Set(caps.map((cap) => cap.split('=')[0]).filter(Boolean));
         con.state.markDirty();
-        if (con.correlatedEcho) con.correlatedEcho.listed(con.state.caps);
+        if (con.correlatedEcho) {
+            con.correlatedEcho.listed(con.state.caps);
+            await con.syncDownstreamCaps();
+        }
         return false;
     }
 
@@ -154,6 +157,7 @@ commands['CAP'] = async function(msg, con) {
 
         if (con.correlatedEcho && removedCaps.some(cap => echoCaps.includes(cap))) {
             con.correlatedEcho.mode = 'checking';
+            await con.syncDownstreamCaps();
             if (con.correlatedEcho.hasWelcome) {
                 con.writeLine('CAP', 'LIST');
             } else if (con.correlatedEcho.listBeforeWelcome) {
@@ -266,7 +270,10 @@ commands['001'] = async function(msg, con) {
 
     // Start throttling messages sent to the server so we don't get flooded off
     con.throttle(config.get('connections.write_throttle', 500));
-    if (con.correlatedEcho) con.correlatedEcho.welcomed();
+    if (con.correlatedEcho) {
+        con.correlatedEcho.welcomed();
+        await con.syncDownstreamCaps();
+    }
 
     return false;
 };

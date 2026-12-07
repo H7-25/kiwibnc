@@ -322,12 +322,25 @@ class ConnectionIncoming {
 
         // No previous CAP LS to compare with, or not yet registered.
         // Just cache the latest offered list for future diffs.
-        if (!this.state.netRegistered || previouslyOffered.length === 0) {
+        const revokeEcho = this.state.caps.has('echo-message') &&
+            !availableCaps.has('echo-message');
+
+        if (revokeEcho) {
+            this.state.caps.delete('echo-message');
+            this.state.markDirty();
+        }
+
+        if (!this.state.netRegistered ||
+            (previouslyOffered.length === 0 && !revokeEcho)) {
             return;
         }
 
         let addedCaps = availableList.filter(cap => !previouslyOfferedSet.has(cap));
         let removedCaps = previouslyOffered.filter(cap => !availableCaps.has(cap));
+
+        if (revokeEcho && !removedCaps.includes('echo-message')) {
+            removedCaps.push('echo-message');
+        }
         if (addedCaps.length === 0 && removedCaps.length === 0) {
             return;
         }

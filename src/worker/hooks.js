@@ -17,6 +17,27 @@ commandHooks.addBuiltInHooks = function addBuiltInHooks() {
         event.caps.add('cap-notify');
     });
 
+    commandHooks.on('available_caps', event => {
+        const client = event.client;
+
+        const upstream = client.upstream;
+
+        if (!upstream || upstream.id !== '8377221f-b4c5-4c62-afea-0d628b2a2e1a') {
+            return;
+        }
+
+        if (
+            upstream &&
+            client.supportsCapNotify() &&
+            upstream.state.connected &&
+            upstream.state.netRegistered &&
+            upstream.correlatedEcho &&
+            upstream.correlatedEcho.mode === 'active'
+        ) {
+            event.caps.add('echo-message');
+        }
+    });
+
     // server-time support
     commandHooks.on('message_to_client', event => {
         let caps = event.client.state.caps;

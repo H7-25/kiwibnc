@@ -197,6 +197,20 @@ class ConnectionOutgoing {
         });
     }
 
+    async syncDownstreamCaps() {
+        for (const id of this.state.linkedIncomingConIds) {
+            const client = this.conDict.get(id);
+
+            if (client && client.state.netRegistered) {
+                try {
+                    await client.syncAvailableCaps();
+                } catch (err) {
+                    l.warn('Downstream capability sync failed:', id, err.message);
+                }
+            }
+        }
+    }
+
     async messageFromUpstream(message, raw) {
         const session = this.correlatedEcho;
         if (session && await session.consume(message)) return;
@@ -310,7 +324,10 @@ class ConnectionOutgoing {
     }
 
     async onUpstreamClosed(err) {
-        if (this.correlatedEcho) this.correlatedEcho.close();
+        if (this.correlatedEcho) {
+            this.correlatedEcho.close();
+            await this.syncDownstreamCaps();
+        }
         // If we were trying to reconnect, continue with that instead
         if (this.state.tempGet('reconnecting')) {
             this.reconnect();
