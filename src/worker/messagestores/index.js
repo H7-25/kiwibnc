@@ -60,6 +60,42 @@ class MessageStores {
         );
     }
 
+    get supportsTimelinePlayback() {
+        const readable = this.stores.find(s => s.supportsRead);
+
+        return Boolean(
+            readable &&
+            typeof readable.getTimelinePage === 'function' &&
+            typeof readable.getTimelineTargets === 'function'
+        );
+    }
+
+    async getTimelinePage(...args) {
+        const readable = this.stores.find(s => s.supportsRead);
+
+        if (
+            !readable ||
+            typeof readable.getTimelinePage !== 'function'
+        ) {
+            return null;
+        }
+
+        return await readable.getTimelinePage(...args);
+    }
+
+    async getTimelineTargets(...args) {
+        const readable = this.stores.find(s => s.supportsRead);
+
+        if (
+            !readable ||
+            typeof readable.getTimelineTargets !== 'function'
+        ) {
+            return null;
+        }
+
+        return await readable.getTimelineTargets(...args);
+    }
+
     async getMessagesFromMsgId(...args) {
         let readable = this.stores.find(s => s.supportsRead);
         if (!readable) {

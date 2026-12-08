@@ -580,6 +580,60 @@ class SqliteMessageStore {
         return rows;
     }
 
+    async getTimelineTargets(userId, networkId, fromTime, toTime, length) {
+        const messagesTmr = this.stats.timerStart('lookup.time');
+
+        try {
+            const direction = fromTime <= toTime ? 'ASC' : 'DESC';
+
+            const rows = this.db.prepare(`
+                WITH target_activity AS (
+                    SELECT
+                        targets.bufferref,
+                        MAX(
+                            targets.last_time,
+                            COALESCE(
+                                (
+                                    SELECT event_time
+                                    FROM reaction_events
+                                    WHERE user_id = targets.user_id
+                                      AND network_id = targets.network_id
+                                      AND bufferref = targets.bufferref
+                                    ORDER BY event_time DESC, event_seq DESC
+                                    LIMIT 1
+                                ),
+                                targets.last_time
+                            )
+                        ) AS time
+                    FROM chathistory_targets targets
+                    WHERE targets.user_id = :user_id
+                      AND targets.network_id = :network_id
+                )
+                SELECT
+                    d_buffer.data AS buffer,
+                    activity.time
+                FROM target_activity activity
+                INNER JOIN data d_buffer
+                    ON activity.bufferref = d_buffer.id
+                WHERE activity.time > :from_time
+                  AND activity.time < :to_time
+                ORDER BY activity.time ${direction},
+                         activity.bufferref ${direction}
+                LIMIT :limit
+            `).all({
+                user_id: userId,
+                network_id: networkId,
+                from_time: Math.min(fromTime, toTime),
+                to_time: Math.max(fromTime, toTime),
+                limit: length || 50,
+            });
+
+            return direction === 'DESC' ? rows.reverse() : rows;
+        } finally {
+            messagesTmr.stop();
+        }
+    }
+
     async getReactionEventsForMessages(userId, networkId, buffer, parentMsgids) {
         const ids = [...new Set(parentMsgids.filter(
             id => typeof id === 'string' && id.length > 0
@@ -623,6 +677,501 @@ class SqliteMessageStore {
 
             return message;
         });
+    }
+
+    resolveTimelineAnchor(userId, networkId, bufferRef, reference) {
+        if (!reference) {
+            return null;
+        }
+
+        if (reference.type === 'timestamp') {
+            if (!Number.isSafeInteger(reference.value)) {
+                return null;
+            }
+
+            return {
+                time: reference.value,
+                source: null,
+                seq: null,
+            };
+        }
+
+        if (
+            reference.type !== 'msgid' ||
+            typeof reference.value !== 'string' ||
+            !reference.value.length
+        ) {
+            return null;
+        }
+
+        const rows = this.db.prepare(`
+            SELECT
+                time,
+                0 AS source,
+                rowid AS seq
+            FROM logs INDEXED BY logs_msgid
+            WHERE user_id = :user_id
+              AND network_id = :network_id
+              AND bufferref = :bufferref
+              AND msgid = :msgid
+              AND type IN (1, 2)
+
+            UNION ALL
+
+            SELECT
+                event_time AS time,
+                1 AS source,
+                event_seq AS seq
+            FROM reaction_events
+            WHERE user_id = :user_id
+              AND network_id = :network_id
+              AND bufferref = :bufferref
+              AND event_msgid = :msgid
+
+            LIMIT 2
+        `).all({
+            user_id: userId,
+            network_id: networkId,
+            bufferref: bufferRef,
+            msgid: reference.value,
+        });
+
+        if (rows.length !== 1) {
+            return null;
+        }
+
+        return rows[0];
+    }
+
+    selectTimelineKeys(
+        userId, networkId, bufferRef, lower, upper, descending, length
+    ) {
+        if (!Number.isSafeInteger(length) || length < 1) {
+            throw new RangeError('Invalid timeline page length');
+        }
+
+        const direction = descending ? 'DESC' : 'ASC';
+
+        const select = (source) => {
+            const isReaction = source === 1;
+            const table = isReaction ? 'reaction_events' : 'logs';
+            const timeColumn = isReaction ? 'event_time' : 'time';
+            const seqColumn = isReaction ? 'event_seq' : 'rowid';
+
+            const params = {
+                user_id: userId,
+                network_id: networkId,
+                bufferref: bufferRef,
+                limit: length,
+            };
+
+            const conditions = [
+                'user_id = :user_id',
+                'network_id = :network_id',
+                'bufferref = :bufferref',
+            ];
+
+            if (!isReaction) {
+                conditions.push('type IN (1, 2)');
+            }
+
+            const addBoundary = (anchor, name, isLower) => {
+                if (!anchor) {
+                    return;
+                }
+
+                const operator = isLower ? '>' : '<';
+                params[name + 'Time'] = anchor.time;
+
+                if (anchor.source === null) {
+                    conditions.push(
+                        `${timeColumn} ${operator} :${name}Time`
+                    );
+                } else if (anchor.source === source) {
+                    params[name + 'Seq'] = anchor.seq;
+
+                    conditions.push(
+                        `(${timeColumn}, ${seqColumn})
+                         ${operator} (:${name}Time, :${name}Seq)`
+                    );
+                } else {
+                    const inclusive = isLower
+                        ? source > anchor.source
+                        : source < anchor.source;
+
+                    const comparison = inclusive
+                        ? operator + '='
+                        : operator;
+
+                    conditions.push(
+                        `${timeColumn} ${comparison} :${name}Time`
+                    );
+                }
+            };
+
+            addBoundary(lower, 'lower', true);
+            addBoundary(upper, 'upper', false);
+
+            return this.db.prepare(`
+                SELECT
+                    ${timeColumn} AS time,
+                    ${source} AS source,
+                    ${seqColumn} AS seq
+                FROM ${table}
+                WHERE ${conditions.join(' AND ')}
+                ORDER BY
+                    ${timeColumn} ${direction},
+                    ${seqColumn} ${direction}
+                LIMIT :limit
+            `).all(params);
+        };
+
+        const keys = [
+            ...select(0),
+            ...select(1),
+        ];
+
+        const multiplier = descending ? -1 : 1;
+
+        keys.sort((a, b) => multiplier * (
+            a.time - b.time ||
+            a.source - b.source ||
+            a.seq - b.seq
+        ));
+
+        const selected = keys.slice(0, length);
+
+        return descending ? selected.reverse() : selected;
+    }
+
+    loadTimelineMessages(userId, networkId, bufferRef, keys) {
+        const messageIds = keys
+            .filter(key => key.source === 0)
+            .map(key => key.seq);
+
+        const reactionIds = keys
+            .filter(key => key.source === 1)
+            .map(key => key.seq);
+
+        const messages = new Map();
+        const reactions = new Map();
+
+        if (messageIds.length) {
+            const placeholders = messageIds.map(() => '?').join(', ');
+
+            const rows = this.db.prepare(`
+                SELECT
+                    logs.rowid AS seq,
+                    logs.user_id,
+                    logs.network_id,
+                    d_buffer.data AS buffer,
+                    logs.time,
+                    logs.type,
+                    logs.msgid,
+                    d_msgtags.data AS msgtags,
+                    d_params.data AS params,
+                    d_data.data AS data,
+                    d_prefix.data AS prefix
+                FROM logs
+                LEFT JOIN data d_buffer ON logs.bufferref = d_buffer.id
+                LEFT JOIN data d_msgtags ON logs.msgtagsref = d_msgtags.id
+                LEFT JOIN data d_params ON logs.paramsref = d_params.id
+                LEFT JOIN data d_data ON logs.dataref = d_data.id
+                LEFT JOIN data d_prefix ON logs.prefixref = d_prefix.id
+                WHERE logs.user_id = ?
+                  AND logs.network_id = ?
+                  AND logs.bufferref = ?
+                  AND logs.type IN (1, 2)
+                  AND logs.rowid IN (${placeholders})
+            `).all(userId, networkId, bufferRef, ...messageIds);
+
+            const decoded = dbRowsToMessage(rows);
+
+            rows.forEach((row, index) => {
+                messages.set(row.seq, decoded[index]);
+            });
+        }
+
+        if (reactionIds.length) {
+            const placeholders = reactionIds.map(() => '?').join(', ');
+
+            const rows = this.db.prepare(`
+                SELECT
+                    event_seq,
+                    event_time,
+                    prefix,
+                    target,
+                    tags
+                FROM reaction_events
+                WHERE user_id = ?
+                  AND network_id = ?
+                  AND bufferref = ?
+                  AND event_seq IN (${placeholders})
+            `).all(userId, networkId, bufferRef, ...reactionIds);
+
+            for (const row of rows) {
+                const message = new IrcMessage('TAGMSG');
+
+                message.prefix = row.prefix;
+                message.params = [row.target];
+                message.tags = JSON.parse(row.tags);
+
+                if (!message.tags.time) {
+                    message.tags.time = new Date(row.event_time).toISOString();
+                }
+
+                reactions.set(row.event_seq, message);
+            }
+        }
+
+        return keys.map(key => {
+            const message = key.source === 0
+                ? messages.get(key.seq)
+                : reactions.get(key.seq);
+
+            if (!message) {
+                throw new Error('Selected timeline event is missing');
+            }
+
+            return {
+                ...key,
+                message,
+            };
+        });
+    }
+
+    getTimelineContext(
+        userId, networkId, bufferRef, entries, command, from
+    ) {
+        const context = new Map();
+        const parentIds = new Set();
+        const ordinaryReactions = new Set();
+        const firstReactionByParent = new Map();
+
+        const compare = (a, b) => (
+            a.time - b.time ||
+            a.source - b.source ||
+            a.seq - b.seq
+        );
+
+        for (const entry of entries) {
+            const tags = entry.message.tags;
+
+            if (entry.source === 0) {
+                const msgid = tags['draft/msgid'] || tags.msgid;
+
+                if (msgid) {
+                    parentIds.add(msgid);
+                }
+            } else {
+                ordinaryReactions.add(entry.seq);
+
+                const parentMsgid = tags['+reply'];
+
+                if (!firstReactionByParent.has(parentMsgid)) {
+                    firstReactionByParent.set(parentMsgid, entry);
+                }
+            }
+        }
+
+        if (!parentIds.size) {
+            return context;
+        }
+
+        const bounded =
+            command === 'AFTER' ||
+            command === 'BETWEEN' ||
+            (command === 'LATEST' && !!from);
+
+        const pageEnd = entries[entries.length - 1];
+
+        const ids = [...parentIds];
+        const placeholders = ids.map(() => '?').join(', ');
+
+        const rows = this.db.prepare(`
+            SELECT
+                event_seq,
+                parent_msgid,
+                event_time,
+                prefix,
+                target,
+                tags
+            FROM reaction_events
+            WHERE user_id = ?
+              AND network_id = ?
+              AND bufferref = ?
+              AND parent_msgid IN (${placeholders})
+            ORDER BY event_time ASC, event_seq ASC
+        `).iterate(userId, networkId, bufferRef, ...ids);
+
+        for (const row of rows) {
+            if (ordinaryReactions.has(row.event_seq)) {
+                continue;
+            }
+
+            const key = {
+                time: row.event_time,
+                source: 1,
+                seq: row.event_seq,
+            };
+
+            const firstReaction = firstReactionByParent.get(
+                row.parent_msgid
+            );
+
+            if (firstReaction && compare(key, firstReaction) >= 0) {
+                continue;
+            }
+
+            if (bounded && compare(key, pageEnd) > 0) {
+                continue;
+            }
+
+            const message = new IrcMessage('TAGMSG');
+
+            message.prefix = row.prefix;
+            message.params = [row.target];
+            message.tags = JSON.parse(row.tags);
+
+            if (!message.tags.time) {
+                message.tags.time = new Date(row.event_time).toISOString();
+            }
+
+            if (!context.has(row.parent_msgid)) {
+                context.set(row.parent_msgid, []);
+            }
+
+            context.get(row.parent_msgid).push(message);
+        }
+
+        return context;
+    }
+
+    getTimelinePage(userId, networkId, buffer, command, from, to, length) {
+        const readPage = this.db.transaction(() => {
+            const bufferRow = this.db.prepare(`
+                SELECT id
+                FROM data
+                WHERE data = ?
+            `).get(buffer);
+
+            const bufferRef = bufferRow ? bufferRow.id : null;
+
+            const first = from
+                ? this.resolveTimelineAnchor(
+                    userId, networkId, bufferRef, from
+                )
+                : null;
+
+            const second = to
+                ? this.resolveTimelineAnchor(
+                    userId, networkId, bufferRef, to
+                )
+                : null;
+
+            if ((from && !first) || (to && !second)) {
+                return null;
+            }
+
+            let lower = null;
+            let upper = null;
+            let descending = false;
+
+            switch (command) {
+                case 'LATEST':
+                    lower = first;
+                    descending = true;
+                    break;
+
+                case 'BEFORE':
+                    if (!first) {
+                        return null;
+                    }
+
+                    upper = first;
+                    descending = true;
+                    break;
+
+                case 'AFTER':
+                    if (!first) {
+                        return null;
+                    }
+
+                    lower = first;
+                    break;
+
+                case 'BETWEEN': {
+                    if (!first || !second) {
+                        return null;
+                    }
+
+                    if (
+                        first.time === second.time &&
+                        (first.source === null || second.source === null)
+                    ) {
+                        return {
+                            entries: [],
+                            lower: null,
+                            upper: null,
+                        };
+                    }
+
+                    const comparison =
+                        first.time - second.time ||
+                        first.source - second.source ||
+                        first.seq - second.seq;
+
+                    if (comparison <= 0) {
+                        lower = first;
+                        upper = second;
+                    } else {
+                        lower = second;
+                        upper = first;
+                        descending = true;
+                    }
+
+                    break;
+                }
+
+                default:
+                    return null;
+            }
+
+            const keys = this.selectTimelineKeys(
+                userId,
+                networkId,
+                bufferRef,
+                lower,
+                upper,
+                descending,
+                length,
+            );
+
+            const entries = this.loadTimelineMessages(
+                userId,
+                networkId,
+                bufferRef,
+                keys,
+            );
+
+            const context = this.getTimelineContext(
+                userId,
+                networkId,
+                bufferRef,
+                entries,
+                command,
+                from,
+            );
+
+            return {
+                entries,
+                lower,
+                upper,
+                context,
+            };
+        });
+
+        return readPage();
     }
 
     async getMessagesFromMsgId(userId, networkId, buffer, fromMsgId, length) {

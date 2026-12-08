@@ -29,8 +29,60 @@ module.exports.init = async function init(hooks, app) {
         // expected to updated their chathistry specification as it progresses through IRCv3
         event.tokens.push('CHATHISTORY=' + MAX_MESSAGES);
         event.tokens.push('DRAFT/CHATHISTORY=' + MAX_MESSAGES);
+        if (
+            timelinePlaybackEnabled(
+                event.client,
+                event.client.messages
+            )
+        ) {
+            for (let i = event.tokens.length - 1; i >= 0; i--) {
+                const name = event.tokens[i]
+                    .split('=')[0]
+                    .toUpperCase();
+
+                if (name === 'MSGREFTYPES' || name === '-MSGREFTYPES') {
+                    event.tokens.splice(i, 1);
+                }
+            }
+
+            event.tokens.push('MSGREFTYPES=msgid,timestamp');
+        }
     });
 };
+
+async function resolveHistoryNetwork(con, userId) {
+    if (!userId || con.state.authUserId !== userId) {
+        return 0;
+    }
+
+    if (con.state.authNetworkId) {
+        return con.state.authNetworkId;
+    }
+
+    const networks = await con.userDb.getUserNetworks(userId);
+
+    if (con.state.authUserId !== userId) {
+        return 0;
+    }
+
+    if (con.state.authNetworkId) {
+        return con.state.authNetworkId;
+    }
+
+    return networks.length === 1 ? networks[0].id : 0;
+}
+
+function timelinePlaybackEnabled(con, messageDb) {
+    return Boolean(
+        messageDb &&
+        messageDb.supportsTimelinePlayback &&
+        con.state.caps.has('draft/chathistory') &&
+        con.state.caps.has('draft/event-playback') &&
+        con.state.caps.has('message-tags') &&
+        con.state.caps.has('server-time') &&
+        con.state.caps.has('batch')
+    );
+}
 
 async function handleCommand(event) {
     event.preventDefault();
@@ -42,6 +94,13 @@ async function handleCommand(event) {
 
     let subCmd = mParamU(msg, 0, '');
     let target = mParam(msg, 1, '');
+
+    if (
+        timelinePlaybackEnabled(con, messageDb) &&
+        ['LATEST', 'BEFORE', 'AFTER', 'BETWEEN'].includes(subCmd)
+    ) {
+        return commandTimeline(msg, con, messageDb);
+    }
 
     let messages = [];
 
@@ -123,34 +182,304 @@ async function handleCommand(event) {
     }
 };
 
+async function commandTimeline(msg, con, messageDb) {
+    const subCmd = mParamU(msg, 0, '');
+    const target = mParam(msg, 1, '');
+    const rawFrom = mParam(msg, 2, '');
+    const isBetween = subCmd === 'BETWEEN';
+
+    const rawTo = isBetween
+        ? mParam(msg, 3, '')
+        : '';
+
+    const rawLimit = mParam(msg, isBetween ? 4 : 3, '');
+    const requestedLimit = Number(rawLimit);
+
+    const failParams = () => {
+        con.writeMsg(
+            'FAIL',
+            'CHATHISTORY',
+            'INVALID_PARAMS',
+            subCmd,
+            'Invalid history parameters',
+        );
+    };
+
+    const failHistory = () => {
+        con.writeMsg(
+            'FAIL',
+            'CHATHISTORY',
+            'MESSAGE_ERROR',
+            subCmd,
+            target,
+            'Messages could not be retrieved',
+        );
+    };
+
+    if (
+        !target ||
+        msg.params.length !== (isBetween ? 5 : 4) ||
+        !/^\d+$/.test(rawLimit) ||
+        !Number.isSafeInteger(requestedLimit) ||
+        requestedLimit < 1
+    ) {
+        failParams();
+        return;
+    }
+
+    const limit = Math.min(requestedLimit, MAX_MESSAGES);
+
+    const parseTimelineReference = raw => {
+        if (raw === '*') {
+            return null;
+        }
+
+        const reference = parseReference(raw);
+
+        if (reference.type === 'timestamp') {
+            const time = new Date(reference.value).getTime();
+
+            if (!Number.isSafeInteger(time)) {
+                return null;
+            }
+
+            return {
+                type: 'timestamp',
+                value: time,
+            };
+        }
+
+        if (reference.type === 'msgid' && reference.value) {
+            return reference;
+        }
+
+        return null;
+    };
+
+    const from = parseTimelineReference(rawFrom);
+    const to = isBetween
+        ? parseTimelineReference(rawTo)
+        : null;
+
+    if (
+        (!from && !(subCmd === 'LATEST' && rawFrom === '*')) ||
+        (isBetween && !to)
+    ) {
+        failParams();
+        return;
+    }
+
+    const userId = con.state.authUserId;
+
+    if (!userId) {
+        return;
+    }
+
+    let page;
+
+    try {
+        const networkId = await resolveHistoryNetwork(con, userId);
+
+        if (con.state.authUserId !== userId) {
+            return;
+        }
+
+        if (!networkId) {
+            failHistory();
+            return;
+        }
+
+        page = await messageDb.getTimelinePage(
+            userId,
+            networkId,
+            target,
+            subCmd,
+            from,
+            to,
+            limit,
+        );
+    } catch (error) {
+        l.error('CHATHISTORY timeline lookup failed:', error);
+        failHistory();
+        return;
+    }
+
+    if (con.state.authUserId !== userId) {
+        return;
+    }
+
+    if (!page) {
+        failHistory();
+        return;
+    }
+
+    const context = page.context || new Map();
+    const emittedParents = new Set();
+
+    const batchId = Math.round(
+        Math.random() * 1e17
+    ).toString(36);
+
+    let m = new Irc.Message(
+        'BATCH',
+        '+' + batchId,
+        'chathistory',
+        target,
+    );
+
+    m.prefix = 'bnc';
+    con.writeMsg(m);
+
+    for (const entry of page.entries) {
+        const message = entry.message;
+
+        delete message.tags['draft/chathistory-context'];
+        message.tags.batch = batchId;
+
+        con.writeMsg(message);
+
+        if (entry.source !== 0) {
+            continue;
+        }
+
+        const parentMsgid =
+            message.tags['draft/msgid'] || message.tags.msgid;
+
+        if (!parentMsgid || emittedParents.has(parentMsgid)) {
+            continue;
+        }
+
+        emittedParents.add(parentMsgid);
+
+        const reactions = context.get(parentMsgid) || [];
+
+        for (const reaction of reactions) {
+            reaction.tags.batch = batchId;
+            reaction.tags['draft/chathistory-context'] = '';
+
+            con.writeMsg(reaction);
+        }
+    }
+
+    m = new Irc.Message('BATCH', '-' + batchId);
+    m.prefix = 'bnc';
+    con.writeMsg(m);
+}
+
 async function commandTargets(msg, con, messageDb) {
     let fromRef = parseReference(mParam(msg, 1, ''));
     let toRef = parseReference(mParam(msg, 2, ''));
     let paramLimit = parseLimit(mParam(msg, 3, ''), MAX_MESSAGES);
 
-    let networkId = con.state.authNetworkId;
+    const userId = con.state.authUserId;
 
-    if (fromRef.type !== 'timestamp' || toRef.type !== 'timestamp') {
+    if (!userId) {
+        return;
+    }
+
+    let networkId;
+
+    try {
+        networkId = await resolveHistoryNetwork(con, userId);
+    } catch (error) {
+        l.error('CHATHISTORY targets network lookup failed:', error);
+
         con.writeMsg(
             'FAIL',
             'CHATHISTORY',
-            'NEED_MORE_PARAMS',
+            'MESSAGE_ERROR',
             'TARGETS',
-            'Timestamps should be given',
+            '*',
+            'Network could not be resolved',
         );
         return;
     }
 
-    let fromTime = dateToTs(fromRef.value);
-    let toTime = dateToTs(toRef.value);
+    if (con.state.authUserId !== userId) {
+        return;
+    }
 
-    let targets = await messageDb.getTargets(
-        con.state.authUserId,
-        networkId,
-        Math.min(fromTime, toTime),
-        Math.max(fromTime, toTime),
-        paramLimit,
-    );
+    let targets;
+
+    if (timelinePlaybackEnabled(con, messageDb)) {
+        const rawLimit = mParam(msg, 3, '');
+        const requestedLimit = Number(rawLimit);
+
+        const fromTime = new Date(fromRef.value).getTime();
+        const toTime = new Date(toRef.value).getTime();
+
+        if (
+            msg.params.length !== 4 ||
+            fromRef.type !== 'timestamp' ||
+            toRef.type !== 'timestamp' ||
+            mParam(msg, 1, '') === '*' ||
+            mParam(msg, 2, '') === '*' ||
+            !Number.isSafeInteger(fromTime) ||
+            !Number.isSafeInteger(toTime) ||
+            !/^\d+$/.test(rawLimit) ||
+            !Number.isSafeInteger(requestedLimit) ||
+            requestedLimit < 1
+        ) {
+            con.writeMsg(
+                'FAIL',
+                'CHATHISTORY',
+                'INVALID_PARAMS',
+                'TARGETS',
+                'Invalid history parameters',
+            );
+            return;
+        }
+
+        try {
+            targets = networkId
+            ? await messageDb.getTimelineTargets(
+                userId,
+                networkId,
+                fromTime,
+                toTime,
+                Math.min(requestedLimit, MAX_MESSAGES),
+            )
+            : [];
+        } catch (error) {
+            l.error('CHATHISTORY timeline targets lookup failed:', error);
+        }
+
+        if (!targets) {
+            con.writeMsg(
+                'FAIL',
+                'CHATHISTORY',
+                'MESSAGE_ERROR',
+                'TARGETS',
+                '*',
+                'Targets could not be retrieved',
+            );
+            return;
+        }
+    } else {
+        if (fromRef.type !== 'timestamp' || toRef.type !== 'timestamp') {
+            con.writeMsg(
+                'FAIL',
+                'CHATHISTORY',
+                'NEED_MORE_PARAMS',
+                'TARGETS',
+                'Timestamps should be given',
+            );
+            return;
+        }
+
+        let fromTime = dateToTs(fromRef.value);
+        let toTime = dateToTs(toRef.value);
+
+        targets = networkId
+        ? await messageDb.getTargets(
+            userId,
+            networkId,
+            Math.min(fromTime, toTime),
+            Math.max(fromTime, toTime),
+            paramLimit,
+        )
+        : [];
+    }
 
     let batchId = Math.round(Math.random() * 1e17).toString(36);
 
